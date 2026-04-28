@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D Particle Visualizer - Right Hand Tracking</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; color: #fff; font-family: sans-serif; }
+        canvas { display: block; width: 100vw; height: 100vh; }
+        .ui-container { position: absolute; top: 20px; left: 20px; z-index: 10; background: rgba(0,0,0,0.6); padding: 15px; border-radius: 8px; border: 1px solid #333; }
+        h1 { margin: 0 0 10px 0; font-size: 1.2rem; }
+        button { background: #444; color: white; border: none; padding: 8px 12px; margin-right: 5px; cursor: pointer; border-radius: 4px; transition: background 0.3s; }
+        button:hover { background: #666; }
+        button.active { background: #007bff; }
+        #videoElement { display: none; } /* Sembunyikan video asli */
+        .status { margin-top: 10px; font-size: 0.9rem; color: #aaa; }
+    </style>
+    
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <div class="ui-container">
+        <h1>Visualizer Controls</h1>
+        <div>
+            <button id="btnSolar" class="active">Solar System</button>
+            <button id="btnUniverse">Observable Universe</button>
+        </div>
+        <div>
+            <button id="btnAudio" style="margin-top: 10px; background: #28a745;">Enable Audio Reactivity</button>
+        </div>
+        <div class="status" id="handStatus">Mencari Tangan Kanan...</div>
+    </div>
+
+    <video id="videoElement" autoplay playsinline></video>
+
+    <script>
+        // ==========================================
+        // 1. SETUP THREE.JS & SCENE
+        // ==========================================
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.z = 50;
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        let particleSystem;
+        let currentMode = 'solar'; // Default mode
+
+        // ==========================================
+        // 2. SETUP DESAIN PARTIKEL
+        // ==========================================
+        function createParticles(mode) {
+            if (particleSystem) scene.remove(particleSystem);
+
+            const particleCount = mode === 'solar' ? 10000 : 30000;
+            const geometry = new THREE.BufferGeometry();
+            const positions = new Float32Array(particleCount * 3);
+            const colors = new Float32Array(particleCount * 3);
+
+            const color = new THREE.Color();
+
+            for (let i = 0; i < particleCount; i++) {
+                if (mode === 'solar') {
+                    // Desain Solar System: Matahari padat di tengah, orbit spiral di luar
+                    const isSun = Math.random() > 0.8;
+                    const radius = isSun ? Math.random() * 5 : 10 + Math.random() * 30;
+                    const theta = Math.random() * Math.PI * 2;
+                    const yOffset = (Math.random() - 0.5) * (isSun ? 5 : 2);
+                    
+                    positions[i * 3] = Math.cos(theta) * radius;
+                    positions[i * 3 + 1] = yOffset;
+                    positions[i * 3 + 2] = Math.sin(theta) * radius;
+
+                    if (isSun) color.setHSL(0.1 + Math.random() * 0.05, 1.0, 0.5); // Orange/Yellow
+                    else color.setHSL(0.5 + Math.random() * 0.3, 0.8, 0.6); // Blue/Purple planets
+                } else {
+                    // Desain Observable Universe: Cluster acak / Galaksi
+                    const u = Math.random();
+                    const v = Math.random();
+                    const theta = u * 2.0 * Math.PI;
+                    const phi = Math.acos(2.0 * v - 1.0);
+                    const r = Math.cbrt(Math.random()) * 60; // Distribusi volume bola
+
+                    positions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
+                    positions[i * 3 + 1] = r * Math.sin(phi) * Math.sin(theta);
+                    positions[i * 3 + 2] = r * Math.cos(phi);
+
+                    color.setHSL(Math.random(), 0.7, 0.8);
+                }
+
+                colors[i * 3] = color.r;
+                colors[i * 3 + 1] = color.g;
+                colors[i * 3 + 2] = color.b;
+            }
+
+            geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+            const material = new THREE.PointsMaterial({
+                size: mode === 'solar' ? 0.3 : 0.15,
+                vertexColors: true,
+                transparent: true,
+                opacity: 0.8,
+                blending: THREE.AdditiveBlending
+            });
+
+            particleSystem = new THREE.Points(geometry, material);
+            scene.add(particleSystem);
+        }
+
+        // Inisialisasi awal ke Solar System
+        createParticles('solar');
+
+        // ==========================================
+        // 3. VARIABEL TARGET & LERP (DECOUPLED PHYSICS)
+        // ==========================================
+        // Variabel Target (Dikendalikan oleh MediaPipe)
+        let targetPosX = 0, targetPosY = 0;
+        let targetScale = 1.0;
+        let targetRotZ = 0;
+
+        // Variabel Saat Ini (Dieksekusi di render loop)
+        let currentPosX = 0, currentPosY = 0;
+        let currentScale = 1.0;
+        let currentRotZ = 0;
+
+        const LERP_FACTOR = 0.08; // Kecepatan penghalusan
+
+        // ==========================================
+        // 4. SETUP AUDIO REACTIVITY
+        // ==========================================
+        let audioContext, analyser, dataArray;
+        let isAudioEnabled = false;
+
+        document.getElementById('btnAudio').addEventListener('click', async () => {
+            if (!isAudioEnabled) {
+                try {
+                    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                    analyser = audioContext.createAnalyser();
+                    analyser.fftSize = 256;
+                    const source = audioContext.createMediaStreamSource(stream);
+                    source.connect(analyser);
+                    dataArray = new Uint8Array(analyser.frequencyBinCount);
+                    isAudioEnabled = true;
+                    document.getElementById('btnAudio').textContent = "Audio Enabled";
+                    document.getElementById('btnAudio').style.background = "#dc3545";
+                } catch (err) {
+                    alert("Gagal mengakses mikrofon.");
+                }
+            }
+        });
+
+        // ==========================================
+        // 5. SETUP MEDIAPIPE HANDS (RIGHT HAND EXCLUSIVE)
+        // ==========================================
+        const videoElement = document.getElementById('videoElement');
+        const statusElement = document.getElementById('handStatus');
+
+        function onResults(results) {
+            let rightHandFound = false;
+
+            // Periksa apakah ada tangan yang terdeteksi
+            if (results.multiHandLandmarks && results.multiHandedness) {
+                
+                // Looping semua tangan yang terdeteksi
+                for (let i = 0; i < results.multiHandedness.length; i++) {
+                    const label = results.multiHandedness[i].classification[0].label;
+                    
+                    // PENTING: Karena kamera menggunakan selfieMode: true (efek cermin),
+                    // Tangan Kanan fisik pengguna akan diidentifikasi dengan label "Left" oleh MediaPipe.
+                    if (label === 'Left') {
+                        rightHandFound = true;
+                        const landmarks = results.multiHandLandmarks[i];
+
+                        // Ekstrak posisi Pergelangan (Wrist) untuk pergerakan XY
+                        const wrist = landmarks[0];
+                        targetPosX = (wrist.x - 0.5) * 60; // Map koordinat 0-1 ke rentang 3D
+                        targetPosY = -(wrist.y - 0.5) * 40;
+
+                        // Ekstrak Ujung Telunjuk dan Jempol untuk Skala & Rotasi Z
+                        const indexTip = landmarks[8];
+                        const thumbTip = landmarks[4];
+                        
+                        const dx = indexTip.x - thumbTip.x;
+                        const dy = indexTip.y - thumbTip.y;
+                        const distance = Math.sqrt(dx*dx + dy*dy);
+
+                        targetScale = 0.5 + (distance * 3.0); // Cubit/Jauhkan jari untuk skala
+                        targetRotZ = Math.atan2(dy, dx);      // Putar jari untuk rotasi
+
+                        statusElement.textContent = "Tangan Kanan Terdeteksi - Mengontrol!";
+                        statusElement.style.color = "#28a745";
+                        
+                        break; // Tangan kanan ditemukan, hentikan loop (abaikan tangan kiri jika ada)
+                    }
+                }
+            }
+
+            // FALLBACK REST STATE: Jika tidak ada tangan kanan terdeteksi
+            if (!rightHandFound) {
+                targetPosX = 0;
+                targetPosY = 0;
+                targetScale = 1.0;
+                targetRotZ = 0;
+                statusElement.textContent = "Tangan Kanan Tidak Terdeteksi - Rest State.";
+                statusElement.style.color = "#dc3545";
+            }
+        }
+
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+
+        hands.setOptions({
+            maxNumHands: 2, // Izinkan 2 agar kita bisa memilah mana yang kanan/kiri
+            modelComplexity: 1,
+            minDetectionConfidence: 0.6,
+            minTrackingConfidence: 0.6
+        });
+        hands.onResults(onResults);
+
+        const cameraMedia = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 640,
+            height: 480
+        });
+        cameraMedia.start();
+
+        // ==========================================
+        // 6. UI EVENT LISTENERS
+        // ==========================================
+        document.getElementById('btnSolar').addEventListener('click', (e) => {
+            currentMode = 'solar';
+            createParticles(currentMode);
+            e.target.classList.add('active');
+            document.getElementById('btnUniverse').classList.remove('active');
+        });
+
+        document.getElementById('btnUniverse').addEventListener('click', (e) => {
+            currentMode = 'universe';
+            createParticles(currentMode);
+            e.target.classList.add('active');
+            document.getElementById('btnSolar').classList.remove('active');
+        });
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        // ==========================================
+        // 7. RENDER LOOP (DECOUPLED CONTINUOUS LERP)
+        // ==========================================
+        function animate() {
+            requestAnimationFrame(animate);
+
+            // 1. Continuous Lerping untuk Fisika yang Halus (Decoupled dari MediaPipe FPS)
+            currentPosX += (targetPosX - currentPosX) * LERP_FACTOR;
+            currentPosY += (targetPosY - currentPosY) * LERP_FACTOR;
+            currentScale += (targetScale - currentScale) * LERP_FACTOR;
+            
+            // Lerp Rotasi dengan penanganan lompatan sudut (angle wrapping) minimal
+            currentRotZ += (targetRotZ - currentRotZ) * LERP_FACTOR;
+
+            // 2. Terapkan hasil lerp ke Sistem Partikel
+            if (particleSystem) {
+                particleSystem.position.x = currentPosX;
+                particleSystem.position.y = currentPosY;
+                particleSystem.scale.set(currentScale, currentScale, currentScale);
+                particleSystem.rotation.z = currentRotZ;
+
+                // Animasi pasif berputar secara perlahan
+                particleSystem.rotation.y += currentMode === 'solar' ? 0.005 : 0.002;
+                particleSystem.rotation.x += 0.001;
+
+                // 3. Audio Reactivity Terintegrasi (Jika aktif)
+                if (isAudioEnabled && analyser) {
+                    analyser.getByteFrequencyData(dataArray);
+                    let average = 0;
+                    for(let i = 0; i < dataArray.length; i++) {
+                        average += dataArray[i];
+                    }
+                    average = average / dataArray.length;
+                    
+                    // Bereaksi terhadap bass/volume dengan berdenyut ringan
+                    const audioScale = 1.0 + (average / 256) * 0.5; 
+                    particleSystem.scale.multiplyScalar(audioScale);
+                }
+            }
+
+            renderer.render(scene, camera);
+        }
+
+        animate();
+    </script>
+</body>
+</html>
